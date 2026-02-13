@@ -13,9 +13,10 @@ from torch import Tensor
 import torch.nn.functional as F
 
 import brevitas
-from brevitas.nn import QuantIdentity
-from brevitas.nn import QuantSigmoid
-from brevitas.nn import QuantTanh
+from brevitas.nn.quant_activation import QuantIdentity
+from brevitas.nn.quant_activation import QuantSigmoid
+from brevitas.nn.quant_activation import QuantTanh
+from brevitas.nn.quant_linear import QuantLinear
 from brevitas.nn.mixin import QuantBiasMixin
 from brevitas.nn.mixin import QuantWeightMixin
 from brevitas.nn.mixin.base import QuantRecurrentLayerMixin
@@ -23,7 +24,7 @@ from brevitas.quant import Int8ActPerTensorFloat
 from brevitas.quant import Int8WeightPerTensorFloat
 from brevitas.quant import Int32Bias
 from brevitas.quant import Uint8ActPerTensorFloat
-from brevitas.quant_tensor import _unpack_quant_tensor
+from brevitas.quant_tensor import _unpack_quant_tensor, IntQuantTensor
 
 QuantTupleShortEnabled = List[Tuple[Tensor, Tensor, Tensor, Tensor]]
 QuantTupleShortDisabled = List[Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]]
@@ -1300,7 +1301,7 @@ class _QuantGRULayer(QuantRecurrentLayerMixin, nn.Module):
 
         # select cell implementation --------------------------------------
         cell = self.export_handler if self.export_mode else (
-               self.fast_cell    if self.fast_mode   else self.cell)
+               self.fast_cell      if self.fast_mode   else self.cell)
 
         cell_out = cell(
             q_in_val,
@@ -1370,5 +1371,304 @@ class QuantGRU(QuantRecurrentStackBase):
             return_quant_tensor=return_quant_tensor,
             dtype=dtype,
             device=device,
+            **kwargs,
+        )
+
+
+# -------------------------------------------------------------------------
+#  Quantised minGRU
+# -------------------------------------------------------------------------
+
+# -------------------------------------------------------------------------
+#  Non-linearities used by minGRU (app. B in the paper)
+# -------------------------------------------------------------------------
+def _g(x: Tensor) -> Tensor:
+    return torch.where(x >= 0., x + 0.5, x.sigmoid())
+
+
+
+# =======================================================================
+#  Cell (single direction, one time-step helper + sequence helper)
+# =======================================================================
+
+class _QuantMinGRUCell(nn.Module):
+    """
+    Minimal-parameter GRU cell with quantisation hooks.
+
+    ─ input projection:  x  →  [ h̃  ‖ gate ]
+    ─ hidden state is *positive* (enforced by g(·) ≥ 0)
+    ─ “prev_hidden” is optional (default = 0).  No hidden-to-hidden matmul.
+    """
+
+    __constants__ = ['batch_first', 'reverse_input']
+
+    def __init__(
+        self,
+        input_size:        int,
+        hidden_size:       int,
+        weight_quant,
+        bias_quant,
+        io_quant,
+        gate_acc_quant,
+        sigmoid_quant,
+        batch_first:       bool,
+        reverse_input:     bool,
+        return_quant:      bool,
+        dtype: torch.dtype,
+        device: torch.device,
+        **kwargs
+    ):
+        super().__init__()
+
+        # Projection (shared for h̃  and  gate)
+        self.in_proj = QuantLinear(
+            input_size,
+            hidden_size * 2,
+            bias=False,
+            weight_quant=weight_quant,
+            bias_quant=None,
+            dtype=dtype, device=device,
+            **kwargs
+        )
+
+        # Run-time quantisers
+        self.io_quant    = QuantIdentity(io_quant,    act_kwargs_prefix='io_',    **kwargs).act_quant
+        self.acc_quant   = QuantIdentity(gate_acc_quant, act_kwargs_prefix='acc_',   **kwargs).act_quant
+        self.sigmoid_q   = QuantIdentity(sigmoid_quant,  act_kwargs_prefix='sigmoid_', **kwargs).act_quant
+
+        # Keep flags
+        self.batch_first   = batch_first
+        self.reverse_input = reverse_input
+        self.return_quant  = return_quant
+
+    # ---------------------------------------------------------------
+    #  Single time-step (sequential fallback - used also by scan path)
+    # ---------------------------------------------------------------
+    def forward_iter(self, q_x: Tensor, h_prev: Tensor | None):
+        proj     = self.in_proj(q_x)                    # [..., 2H]
+        h_tilde, gate_pre = proj.chunk(2, dim=-1)
+
+        h_tilde_q = self.acc_quant(_g(h_tilde))[0]      # enforce positivity
+        z_q       = self.sigmoid_q(torch.sigmoid(gate_pre))[0]
+
+        if h_prev is None:
+            h_prev = torch.zeros_like(h_tilde_q)
+
+        h_next = z_q * h_prev + (1. - z_q) * h_tilde_q
+        return h_next                                    # (B,H)
+
+    # ---------------------------------------------------------------
+    #  Whole sequence  (handles batch-first / reverse)
+    # ---------------------------------------------------------------
+    def forward(self, q_in: Tensor, h0: Tensor | None = None):
+        # q_in            : (T,B,F) or (B,T,F)
+        # h0 (optional)   : (B,H)
+        seq_dim  = 1 if self.batch_first else 0
+        steps    = q_in.unbind(dim=seq_dim)
+        if self.reverse_input:
+            steps = list(reversed(steps))
+
+        outs   = []
+        h_prev = h0
+
+        for step in steps:
+            h_prev = self.forward_iter(step, h_prev)
+            outs.append(h_prev)
+
+        if self.reverse_input:
+            outs = list(reversed(outs))
+
+        out_seq = torch.stack(outs, dim=seq_dim)        # (T,B,H) / (B,T,H)
+
+        if self.return_quant:
+            # pack as IntQuantTensor so that downstream layers
+            # (e.g. exporters) see the same object type as in QuantGRU
+            out_seq = IntQuantTensor(
+                out_seq,
+                self.io_quant.scale(),
+                self.io_quant.zero_point(),
+                self.io_quant.bit_width(),
+                self.io_quant.is_signed,
+                training=self.training
+            )
+
+        return out_seq, h_prev.unsqueeze(seq_dim)       # mimic GRU API
+
+
+# =======================================================================
+#  One directional layer  (mirrors _QuantGRULayer)
+# =======================================================================
+
+class _QuantMinGRULayer(QuantRecurrentLayerMixin, nn.Module):
+
+    def __init__(
+        self,
+        input_size:  int,
+        hidden_size: int,
+        bias:        bool,
+        batch_first: bool,
+        weight_quant,
+        bias_quant,
+        io_quant,
+        gate_acc_quant,
+        sigmoid_quant,
+        reverse_input: bool,
+        quantize_output_only: bool,
+        shared_input_hidden_weights: bool,          # kept for API symmetry (noop)
+        shared_intra_layer_weight_quant: bool,      # noop (only 1 weight tensor)
+        shared_intra_layer_gate_acc_quant: bool,    # noop (only 1 acc quant)
+        dtype: torch.dtype | None,
+        device: torch.device | None,
+        return_quant_tensor: bool,
+        **kwargs
+    ):
+        nn.Module.__init__(self)
+
+        cell = _QuantMinGRUCell(
+            input_size     = input_size,
+            hidden_size    = hidden_size,
+            weight_quant   = weight_quant,
+            bias_quant     = bias_quant,
+            io_quant       = io_quant,
+            gate_acc_quant = gate_acc_quant,
+            sigmoid_quant  = sigmoid_quant,
+            batch_first    = batch_first,
+            reverse_input  = reverse_input,
+            return_quant   = return_quant_tensor,
+            dtype          = dtype,
+            device         = device,
+            **kwargs
+        )
+
+        QuantRecurrentLayerMixin.__init__(
+            self,
+            cell                      = cell,
+            io_quant                  = cell.io_quant,
+            input_size                = input_size,
+            hidden_size               = hidden_size,
+            reverse_input             = reverse_input,
+            quantize_output_only      = quantize_output_only,
+            shared_input_hidden_weights = False,      # not meaningful here
+            return_quant_tensor       = return_quant_tensor
+        )
+
+    # the mixin already handles:   forward( inp, state )
+    # – state packing/unpacking
+    # – fast-path / export-path selection
+    @property
+    def weights_to_share(self):
+        # nothing to share – but must be a mapping, not None
+        return {}
+
+
+    @property
+    def quantizers_to_share(self):
+        # idem – keep API contract satisfied
+        return {}
+
+
+    @property
+    def fast_cell(self):
+        # if getattr(self, "_fast_cell", None) is not None:
+        #     return self._fast_cell
+# 
+        # # wrap proxies so the fast cell still returns tuples if quant disabled
+        # self._fast_cell = _QuantMinGRUCell(
+        #     output_quant       = self._wrap_act_proxy("output_quant"),
+        #     gate_acc_quant     = self._wrap_act_proxy("gate_acc_quant"),
+        #     sigmoid_quant      = self._wrap_act_proxy("sigmoid_quant"),
+        #     tanh_quant         = self._wrap_act_proxy("tanh_quant"),
+        #     reverse_input      = self.cell.reverse_input,
+        #     batch_first        = self.cell.batch_first,
+        #     output_quant_enabled = self.cell.output_quant.is_quant_enabled,
+        #     fast_impl          = True,
+        # )
+        # if brevitas.config.JIT_ENABLED:
+        #     self._fast_cell = torch.jit.script(self._fast_cell)
+        # return self._fast_cell
+
+
+        if getattr(self, "_fast_cell", None) is None:
+            self._fast_cell = self.cell
+        return self._fast_cell
+
+
+    def forward(self, inp, hidden_state=None):
+        # Maybe-quantise input
+        q_in_val = _unpack_quant_tensor(self.maybe_quantize_input(inp))
+
+        # Maybe-quantise hidden state
+        q_h0 = self.maybe_quantize_state(q_in_val, hidden_state,
+                                         self.cell.io_quant)
+
+        # Choose the implementation
+        cell = self.export_handler if self.export_mode else (
+               self.fast_cell      if self.fast_mode   else self.cell)
+
+        # Run the cell – it owns its projection weights
+        q_out_seq, q_h_n = cell(q_in_val, _unpack_quant_tensor(q_h0))
+
+        # Pack results
+        q_out = self.pack_quant_outputs(q_out_seq)
+        q_h_n = self.pack_quant_state(q_h_n, self.cell.io_quant)
+        return q_out, q_h_n
+
+
+# =======================================================================
+#  Public multi-layer (and bidirectional) wrapper
+# =======================================================================
+
+class QuantMinGRU(QuantRecurrentStackBase):
+    r"""
+    **QuantMinGRU**
+
+    Minimal-parameter GRU with quantisation;
+    same external API as :class:`~brevitas.nn.quant_rnn.QuantGRU`.
+    """
+
+    def __init__(
+        self,
+        input_size:  int,
+        hidden_size: int,
+        num_layers:  int                   = 1,
+        bias:        bool                  = False,   # minGRU has no bias - keep for API
+        batch_first: bool                  = False,
+        bidirectional: bool                = False,
+        # quantiser defaults ------------------------------------------------
+        weight_quant                      = Int8WeightPerTensorFloat,
+        bias_quant                        = Int32Bias,            # ignored
+        io_quant                          = Int8ActPerTensorFloat,
+        gate_acc_quant                    = Int8ActPerTensorFloat,
+        sigmoid_quant                     = Uint8ActPerTensorFloat,
+        # sharing flags (mostly no-ops here, kept for parity) ---------------
+        shared_input_hidden_weights: bool            = False,
+        shared_intra_layer_weight_quant: bool        = False,
+        shared_intra_layer_gate_acc_quant: bool      = False,
+        # misc --------------------------------------------------------------
+        return_quant_tensor: bool         = False,
+        dtype: torch.dtype | None         = None,
+        device: torch.device | None       = None,
+        **kwargs,
+    ):
+        super().__init__(
+            layer_impl                        = _QuantMinGRULayer,
+            input_size                        = input_size,
+            hidden_size                       = hidden_size,
+            num_layers                        = num_layers,
+            bidirectional                     = bidirectional,
+            io_quant                          = io_quant,
+            shared_input_hidden_weights       = shared_input_hidden_weights,
+            dtype                             = dtype,
+            device                            = device,
+            return_quant_tensor               = return_quant_tensor,
+            #  passthrough to layer_impl ------------------------------------
+            bias              = bias,
+            batch_first       = batch_first,
+            weight_quant      = weight_quant,
+            bias_quant        = bias_quant,
+            gate_acc_quant    = gate_acc_quant,
+            sigmoid_quant     = sigmoid_quant,
+            shared_intra_layer_weight_quant   = shared_intra_layer_weight_quant,
+            shared_intra_layer_gate_acc_quant = shared_intra_layer_gate_acc_quant,
             **kwargs,
         )

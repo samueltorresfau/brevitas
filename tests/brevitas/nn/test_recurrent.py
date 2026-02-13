@@ -11,12 +11,12 @@ import torch
 from brevitas.nn import QuantLSTM
 from brevitas.nn import QuantRNN
 from brevitas.nn import QuantGRU
+from brevitas.nn import QuantMinGRU
 from brevitas.quant_tensor import QuantTensor
 from tests.brevitas.hyp_helper import float_tensor_random_size_st
 
 ATOL = 1e-6
 
-SEQ, BATCH, FEAT, HIDDEN = 5, 3, 8, 11
 
 # -----------------------------------------------------------
 # helper to build random input matching batch_first toggle
@@ -24,15 +24,14 @@ SEQ, BATCH, FEAT, HIDDEN = 5, 3, 8, 11
 def _make_input(seq_len, batch_size, input_size, *, batch_first):
     shape = (batch_size, seq_len, input_size) if batch_first else (seq_len, batch_size, input_size)
     return torch.randn(*shape)
-# Simmilar helper for the test cases
-def _inp(batch_first: bool):
-    shape = (BATCH, SEQ, FEAT) if batch_first else (SEQ, BATCH, FEAT)
-    return torch.randn(*shape)
 
 # ---------------------------------------------------------------------------
 # helper to copy the PyTorch weights & biases into the three-gate layout
 # ---------------------------------------------------------------------------
-def _copy_pt_to_quant(pt_gru: torch.nn.GRU, q_gru: QuantGRU):
+# ---------------------------------------------------------------------------
+# helper to copy the PyTorch weights & biases into the three-gate layout
+# ---------------------------------------------------------------------------
+def _copy_pt_to_quantgru(pt_gru: torch.nn.GRU, q_gru: QuantGRU):
     """
     Map torch.nn.GRU → QuantGRU parameters (handles any #layers and directions).
 
@@ -77,6 +76,155 @@ def _copy_pt_to_quant(pt_gru: torch.nn.GRU, q_gru: QuantGRU):
             q_layer.reset_gate_params.hidden_bias.data.copy_(b_hh[s0])
             q_layer.update_gate_params.hidden_bias.data.copy_(b_hh[s1])
             q_layer.new_gate_params.hidden_bias.data.copy_(b_hh[s2])
+
+
+# ---------------------------------------------------------------------------
+# Reference MinGRU Implementation (PyTorch-only)
+# ---------------------------------------------------------------------------
+def _g(x):
+    return torch.where(x >= 0, x + 0.5, torch.sigmoid(x))
+
+def _log_g(x):
+    return torch.where(x >= 0, (torch.nn.functional.relu(x) + 0.5).log(), -torch.nn.functional.softplus(-x))
+
+def _heinsen_associative_scan_log(log_coeffs, log_values):
+    a_star = log_coeffs.cumsum(dim=1)
+    log_h0_plus_b_star = (log_values - a_star).logcumsumexp(dim=1)
+    return (a_star + log_h0_plus_b_star).exp()
+
+class RefMinGRUCell(torch.nn.Module):
+    def __init__(self, input_size, hidden_size):
+        super().__init__()
+        # In minGRU:  x -> [h_tilde, z]   (size: input_size -> 2*hidden_size)
+        self.linear = torch.nn.Linear(input_size, 2 * hidden_size, bias=False)
+    
+    def forward(self, x, h_prev):
+        # x: (B, input_size)
+        # h_prev: (B, hidden_size)
+        combined = self.linear(x)  # (B, 2*hidden_size)
+        h_tilde_pre, z_pre = combined.chunk(2, dim=-1)
+        
+        h_tilde = _g(h_tilde_pre)
+        z = torch.sigmoid(z_pre)
+        
+        # h_t = z_t * h_{t-1} + (1 - z_t) * h_tilde_t
+        h_next = z * h_prev + (1 - z) * h_tilde
+        return h_next
+
+class RefMinGRULayer(torch.nn.Module):
+    def __init__(self, input_size, hidden_size, batch_first=False):
+        super().__init__()
+        self.cell = RefMinGRUCell(input_size, hidden_size)
+        self.batch_first = batch_first
+        self.hidden_size = hidden_size
+    
+    def forward(self, x, h0=None):
+        # x: (T, B, F) or (B, T, F)
+        if self.batch_first:
+            x = x.transpose(0, 1) # -> (T, B, F)
+        
+        T, B, _ = x.shape
+        if h0 is None:
+            h0 = torch.zeros(B, self.hidden_size, device=x.device, dtype=x.dtype)
+        
+        outs = []
+        h = h0
+        for t in range(T):
+            h = self.cell(x[t], h)
+            outs.append(h)
+        
+        outs = torch.stack(outs, dim=0) # (T, B, H)
+        if self.batch_first:
+            outs = outs.transpose(0, 1) # (B, T, H)
+            
+        return outs, h.unsqueeze(0)
+
+class RefMinGRU(torch.nn.Module):
+    def __init__(self, input_size, hidden_size, num_layers=1, bidirectional=False, batch_first=False):
+        super().__init__()
+        self.layers = torch.nn.ModuleList()
+        self.num_layers = num_layers
+        self.bidirectional = bidirectional
+        self.batch_first = batch_first
+        self.hidden_size = hidden_size
+        self.num_directions = 2 if bidirectional else 1
+        
+        for l in range(num_layers):
+            vals = []
+            layer_input_size = input_size if l == 0 else hidden_size * self.num_directions
+            
+            # Forward layer
+            vals.append(RefMinGRULayer(layer_input_size, hidden_size, batch_first=False))
+            
+            # Backward layer
+            if bidirectional:
+                vals.append(RefMinGRULayer(layer_input_size, hidden_size, batch_first=False))
+            
+            self.layers.append(torch.nn.ModuleList(vals))
+            
+    def forward(self, x, h0=None):
+        # x: (T, B, F) or (B, T, F)
+        if self.batch_first:
+            x = x.transpose(0, 1) # (T, B, F)
+            
+        T, B, _ = x.shape
+        if h0 is None:
+            h0 = torch.zeros(self.num_layers * self.num_directions, B, self.hidden_size, device=x.device, dtype=x.dtype)
+            
+        final_h = []
+        output = x
+        
+        for l, layer_modules in enumerate(self.layers):
+            inputs = output # (T, B, F_l)
+            layer_outputs = []
+            
+            # Forward direction
+            h_fwd = h0[l * self.num_directions]
+            out_fwd, h_n_fwd = layer_modules[0](inputs, h_fwd)
+            layer_outputs.append(out_fwd)
+            final_h.append(h_n_fwd)
+            
+            if self.bidirectional:
+                # Backward direction
+                h_bwd = h0[l * self.num_directions + 1]
+                # Reverse input for backward layer
+                inputs_rev = inputs.flip(0)
+                out_bwd, h_n_bwd = layer_modules[1](inputs_rev, h_bwd)
+                # Reverse output back to original order
+                out_bwd = out_bwd.flip(0)
+                layer_outputs.append(out_bwd)
+                final_h.append(h_n_bwd)
+                
+            output = torch.cat(layer_outputs, dim=-1) # Concat directions
+            
+        final_h = torch.cat(final_h, dim=0) # (L*D, B, H)
+        
+        if self.batch_first:
+            output = output.transpose(0, 1)
+            
+        return output, final_h
+
+def _copy_ref_to_quant_mingru(ref: RefMinGRU, q: QuantMinGRU):
+    """
+    Copy weights from RefMinGRU to QuantMinGRU.
+    RefMinGRU.linear.weight: (2*H, F) -> [h_tilde, z]
+    QuantMinGRU.in_proj.weight: (2*H, F) -> [h_tilde, gate]
+    Note: RefMinGRU has [h_tilde, z] order in chunk.
+    QuantMinGRU has [h_tilde, gate_pre] order in chunk.
+    They match!
+    """
+    for l in range(ref.num_layers):
+        # Forward
+        ref_layer = ref.layers[l][0]
+        q_layer = q.layers[l][0]
+        q_layer.cell.in_proj.weight.data.copy_(ref_layer.cell.linear.weight.data)
+        
+        if ref.bidirectional:
+            # Backward
+            ref_layer_rev = ref.layers[l][1]
+            q_layer_rev = q.layers[l][1]
+            q_layer_rev.cell.in_proj.weight.data.copy_(ref_layer_rev.cell.linear.weight.data)
+
 
 class TestRecurrent:
 
@@ -389,10 +537,16 @@ class TestRecurrent:
     # -----------------------------------------------------------
     @pytest.mark.parametrize("return_quant_tensor", [True, False])
     @pytest.mark.parametrize("batch_first",         [True, False])
-    @pytest.mark.parametrize("bidirectional",       [True, False])
+    @pytest.mark.parametrize("bidirectional",       [True, False, 'shared_input_hidden_weights'])
     @pytest.mark.parametrize("num_layers",          [1, 2])
     def test_quant_gru_shape(self, return_quant_tensor, batch_first, bidirectional, num_layers):
         torch.manual_seed(0)
+
+        # Handle shared weights flag
+        shared_input_hidden_weights = False
+        if bidirectional == 'shared_input_hidden_weights':
+             bidirectional = True
+             shared_input_hidden_weights = True
 
         seq_len, batch_size, input_size, hidden_size = 7, 4, 8, 16
         model = QuantGRU(
@@ -401,6 +555,7 @@ class TestRecurrent:
             num_layers=num_layers,
             batch_first=batch_first,
             bidirectional=bidirectional,
+            shared_input_hidden_weights=shared_input_hidden_weights,
             return_quant_tensor=return_quant_tensor,   # most training loops work with plain tensors
         )
 
@@ -470,6 +625,7 @@ class TestRecurrent:
     @pytest.mark.parametrize("num_layers",    [1, 2])
     def test_gru_quant_matches_base(self, batch_first, bidirectional, num_layers):
         torch.manual_seed(0)
+        SEQ, BATCH, FEAT, HIDDEN = 5, 3, 8, 11
 
         # --- reference -------------------------------------------------------
         pt = torch.nn.GRU(
@@ -494,9 +650,9 @@ class TestRecurrent:
             return_quant_tensor=False,
         )
 
-        _copy_pt_to_quant(pt, q)
+        _copy_pt_to_quantgru(pt, q)
 
-        x = _inp(batch_first)
+        x = _make_input(SEQ, BATCH, FEAT, batch_first=batch_first)
         out_pt, h_pt = pt(x)
         out_q,  h_q  = q(x)
 
@@ -506,6 +662,7 @@ class TestRecurrent:
 
     def test_gru_quant_backward(self):
         torch.manual_seed(1)
+        SEQ, BATCH, FEAT, HIDDEN, batch_first = 5, 3, 8, 11, True
 
         pt = torch.nn.GRU(FEAT, HIDDEN, batch_first=True)
         q  = QuantGRU(
@@ -519,9 +676,9 @@ class TestRecurrent:
             tanh_quant=None,
             return_quant_tensor=False,
         )
-        _copy_pt_to_quant(pt, q)
+        _copy_pt_to_quantgru(pt, q)
 
-        x = _inp(batch_first=True).requires_grad_()
+        x = _make_input(SEQ, BATCH, FEAT, batch_first=batch_first).requires_grad_()
         out, _ = q(x)
         loss = out.mean()
         loss.backward()
@@ -536,6 +693,8 @@ class TestRecurrent:
         "shared_intra_layer_gate_acc_quant",
     ])
     def test_gru_sharing_flags(self, flag):
+        SEQ, BATCH, FEAT, HIDDEN = 5, 3, 8, 11
+
         kwargs = {flag: True, "return_quant_tensor": False}
         if flag == "shared_input_hidden_weights":
             kwargs["bidirectional"] = True
@@ -558,6 +717,97 @@ class TestRecurrent:
 
 
     def test_gru_return_quant_tensor(self):
-        model = QuantGRU(FEAT, HIDDEN, return_quant_tensor=True)
-        out, _ = model(_inp(batch_first=False))
+        SEQ, BATCH, FEAT, HIDDEN, batch_first = 5, 3, 8, 11, True
+        model = QuantGRU(FEAT, HIDDEN, batch_first=batch_first, return_quant_tensor=True)
+        out, _ = model(_make_input(SEQ, BATCH, FEAT, batch_first=batch_first))
         assert isinstance(out, QuantTensor), f"Not found a quantized tensor, but a {type(out).__name__}"
+
+
+    # QuantMinGRU tests
+    
+    # ------------------------------------------------------------------------- 
+    # shape & dtypes 
+    # ------------------------------------------------------------------------- 
+    @pytest.mark.parametrize("batch_first",   [True, False])
+    @pytest.mark.parametrize("bidirectional", [True, False])
+    @pytest.mark.parametrize("num_layers",    [1, 2])
+    def test_min_gru_shape(self, batch_first, bidirectional, num_layers):
+        FEAT, HIDDEN, T, B   = 8, 11, 5, 3
+        model = QuantMinGRU(
+            FEAT, HIDDEN,
+            num_layers     = num_layers,
+            bidirectional  = bidirectional,
+            batch_first    = batch_first,
+            # keep default quantisers
+            return_quant_tensor=False
+        )
+        out, h_n = model(_make_input(T, B, FEAT, batch_first=batch_first))
+
+        dir_mult = 2 if bidirectional else 1
+        exp_out  = (B, T, HIDDEN * dir_mult) if batch_first else (T, B, HIDDEN * dir_mult)
+        exp_h    = (num_layers * dir_mult, B, HIDDEN)
+
+        assert out.shape == exp_out
+        assert h_n.shape == exp_h
+
+    # ------------------------------------------------------------------------- 
+    # back-prop 
+    # ------------------------------------------------------------------------- 
+    def test_min_gru_backward(self):
+        FEAT, HIDDEN, T, B   = 8, 11, 5, 3
+        model = QuantMinGRU(FEAT, HIDDEN, batch_first=True,
+                            weight_quant=None, bias_quant=None, io_quant=None,
+                            gate_acc_quant=None, sigmoid_quant=None)
+        x = _make_input(T, B, FEAT, batch_first=True).requires_grad_()
+        out, _ = model(x)
+        out.sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    # ------------------------------------------------------------------------- 
+    # return_quant_tensor flag 
+    # ------------------------------------------------------------------------- 
+    def test_min_gru_return_quant_tensor(self):
+        FEAT, HIDDEN, T, B   = 8, 11, 5, 3
+        model = QuantMinGRU(FEAT, HIDDEN, return_quant_tensor=True)
+        out, _ = model(_make_input(T, B, FEAT, batch_first=False))
+        assert isinstance(out, QuantTensor)
+
+    # ------------------------------------------------------------------------- 
+    # TorchScript tracing 
+    # ------------------------------------------------------------------------- 
+    def test_min_gru_jit_trace(self):
+        FEAT, HIDDEN, T, B   = 8, 11, 5, 3
+        model = QuantMinGRU(FEAT, HIDDEN, batch_first=True, return_quant_tensor=False)
+        in_data = _make_input(T, B, FEAT, batch_first=True)
+        traced = torch.jit.trace(model, _make_input(T, B, FEAT, batch_first=True))
+        o1, _  = model(in_data)
+        o2, _  = traced(in_data)
+    # ------------------------------------------------------------------------- 
+    # Match against Reference Implementation
+    # ------------------------------------------------------------------------- 
+    @pytest.mark.parametrize("batch_first",   [True, False])
+    @pytest.mark.parametrize("bidirectional", [True, False])
+    @pytest.mark.parametrize("num_layers",    [1, 2])
+    def test_min_gru_match_ref(self, batch_first, bidirectional, num_layers):
+        torch.manual_seed(42)
+        FEAT, HIDDEN, T, B = 8, 11, 5, 3
+        
+        # Reference
+        ref = RefMinGRU(FEAT, HIDDEN, num_layers=num_layers, bidirectional=bidirectional, batch_first=batch_first)
+        
+        # Quantized (FP32 mode)
+        q = QuantMinGRU(
+            FEAT, HIDDEN, num_layers=num_layers, bidirectional=bidirectional, batch_first=batch_first,
+            weight_quant=None, bias_quant=None, io_quant=None, gate_acc_quant=None, sigmoid_quant=None,
+            return_quant_tensor=False
+        )
+        
+        _copy_ref_to_quant_mingru(ref, q)
+        
+        x = _make_input(T, B, FEAT, batch_first=batch_first)
+        
+        out_ref, hn_ref = ref(x)
+        out_q, hn_q = q(x)
+        
+        assert torch.allclose(out_ref, out_q, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(hn_ref, hn_q, atol=1e-5, rtol=1e-5)
