@@ -3,7 +3,9 @@
 
 from typing import Optional
 
+import torch
 from torch import nn
+import torch.nn.functional as F
 
 from brevitas.inject.defaults import Int8ActPerTensorFloat
 from brevitas.inject.defaults import Int8ActPerTensorFloatMinMaxInit
@@ -118,3 +120,23 @@ class QuantIdentity(QuantNLAL):
             act_quant=act_quant,
             return_quant_tensor=return_quant_tensor,
             **kwargs)
+
+
+# MinGRU specific non-linearities
+@torch.jit.script
+def min_gru_g(x: torch.Tensor) -> torch.Tensor:
+    """
+    g(x) = x + 0.5 (if x >= 0)
+         = sigmoid(x) (if x < 0)
+    This matches the stable positive-enforcing nonlinearity from the minGRU paper.
+    """
+    return torch.where(x >= 0, x + 0.5, torch.sigmoid(x))
+
+@torch.jit.script
+def min_gru_log_g(x: torch.Tensor) -> torch.Tensor:
+    """
+    log(g(x)) implemented in a numerically stable way.
+    For x >= 0: log(x + 0.5)
+    For x < 0:  log(sigmoid(x)) = -softplus(-x)
+    """
+    return torch.where(x >= 0, torch.log(x + 0.5), -F.softplus(-x))

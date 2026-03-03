@@ -13,7 +13,7 @@ from torch import Tensor
 import torch.nn.functional as F
 
 import brevitas
-from brevitas.nn.quant_activation import QuantIdentity
+from brevitas.nn.quant_activation import QuantIdentity, min_gru_g
 from brevitas.nn.quant_activation import QuantSigmoid
 from brevitas.nn.quant_activation import QuantTanh
 from brevitas.nn.quant_linear import QuantLinear
@@ -800,6 +800,7 @@ class QuantRecurrentStackBase(nn.Module):
             raise RuntimeError("return_quant_tensor=True requires io_quant != None.")
 
         self.num_directions = 2 if bidirectional else 1
+        self.num_layers = num_layers
         layers = []
         # Add io_quant to kwargs. This allows easy overwriting during sharing
         kwargs['io_quant'] = io_quant
@@ -1379,12 +1380,18 @@ class QuantGRU(QuantRecurrentStackBase):
 #  Quantised minGRU
 # -------------------------------------------------------------------------
 
-# -------------------------------------------------------------------------
-#  Non-linearities used by minGRU (app. B in the paper)
-# -------------------------------------------------------------------------
-def _g(x: Tensor) -> Tensor:
-    return torch.where(x >= 0., x + 0.5, x.sigmoid())
 
+
+def _heinsen_associative_scan_log(log_coeffs: Tensor,
+                                  log_values: Tensor) -> Tensor:
+    """
+    Same associative scan as in the reference implementation,
+    but kept *outside* the torch-scripted cell because it uses
+    `Tensor.logcumsumexp`, which TorchScript already supports.
+    """
+    a_star = log_coeffs.cumsum(dim=1)
+    log_h0_plus_b_star = (log_values - a_star).logcumsumexp(dim=1)
+    return (a_star + log_h0_plus_b_star).exp()
 
 
 # =======================================================================
@@ -1393,14 +1400,14 @@ def _g(x: Tensor) -> Tensor:
 
 class _QuantMinGRUCell(nn.Module):
     """
-    Minimal-parameter GRU cell with quantisation hooks.
+    Minimal GRU cell with quantisation hooks.
 
-    ─ input projection:  x  →  [ h̃  ‖ gate ]
+    ─ input projection:  x  →  [ h̃ ‖ gate ]
     ─ hidden state is *positive* (enforced by g(·) ≥ 0)
     ─ “prev_hidden” is optional (default = 0).  No hidden-to-hidden matmul.
     """
 
-    __constants__ = ['batch_first', 'reverse_input']
+    __constants__ = ['batch_first', 'reverse_input', 'fast_impl', 'parallel']
 
     def __init__(
         self,
@@ -1414,41 +1421,45 @@ class _QuantMinGRUCell(nn.Module):
         batch_first:       bool,
         reverse_input:     bool,
         return_quant:      bool,
+        parallel:          bool,
+        fast_impl:         bool,
         dtype: torch.dtype,
         device: torch.device,
+        output_quant_enabled: bool | None = None,
         **kwargs
     ):
         super().__init__()
 
-        # Projection (shared for h̃  and  gate)
-        self.in_proj = QuantLinear(
-            input_size,
-            hidden_size * 2,
-            bias=False,
-            weight_quant=weight_quant,
-            bias_quant=None,
-            dtype=dtype, device=device,
-            **kwargs
-        )
+        # self.in_proj is not instantiated here. The projection weights 
+        # (w_in, b_in) are owned by the Layer and passed into forward().
+
 
         # Run-time quantisers
-        self.io_quant    = QuantIdentity(io_quant,    act_kwargs_prefix='io_',    **kwargs).act_quant
-        self.acc_quant   = QuantIdentity(gate_acc_quant, act_kwargs_prefix='acc_',   **kwargs).act_quant
-        self.sigmoid_q   = QuantIdentity(sigmoid_quant,  act_kwargs_prefix='sigmoid_', **kwargs).act_quant
+        def _get_act_quant(quant, prefix):
+            if isinstance(quant, nn.Module):
+                return quant
+            return QuantIdentity(quant, act_kwargs_prefix=prefix, **kwargs).act_quant
+
+        self.io_quant    = _get_act_quant(io_quant, 'io_')
+        self.acc_quant   = _get_act_quant(gate_acc_quant, 'acc_')
+        self.sigmoid_q   = _get_act_quant(sigmoid_quant, 'sigmoid_')
 
         # Keep flags
         self.batch_first   = batch_first
         self.reverse_input = reverse_input
         self.return_quant  = return_quant
+        self.parallel      = parallel
+        if output_quant_enabled is None:
+             output_quant_enabled = self.io_quant.is_quant_enabled
 
     # ---------------------------------------------------------------
     #  Single time-step (sequential fallback - used also by scan path)
     # ---------------------------------------------------------------
-    def forward_iter(self, q_x: Tensor, h_prev: Tensor | None):
-        proj     = self.in_proj(q_x)                    # [..., 2H]
+    def forward_iter(self, q_x: Tensor, h_prev: Tensor | None, w_in: Tensor, b_in: Tensor | None):
+        proj     = F.linear(q_x, w_in, b_in)            # [..., 2H]
         h_tilde, gate_pre = proj.chunk(2, dim=-1)
 
-        h_tilde_q = self.acc_quant(_g(h_tilde))[0]      # enforce positivity
+        h_tilde_q = self.acc_quant(min_gru_g(h_tilde))[0]      # enforce positivity
         z_q       = self.sigmoid_q(torch.sigmoid(gate_pre))[0]
 
         if h_prev is None:
@@ -1458,41 +1469,133 @@ class _QuantMinGRUCell(nn.Module):
         return h_next                                    # (B,H)
 
     # ---------------------------------------------------------------
-    #  Whole sequence  (handles batch-first / reverse)
+    #  Whole sequence  (handles batch-first / reverse), parallel scan
     # ---------------------------------------------------------------
-    def forward(self, q_in: Tensor, h0: Tensor | None = None):
+    def forward(self, q_in: Tensor, h0: Tensor | None, w_in: Tensor, b_in: Tensor | None):
         # q_in            : (T,B,F) or (B,T,F)
         # h0 (optional)   : (B,H)
-        seq_dim  = 1 if self.batch_first else 0
-        steps    = q_in.unbind(dim=seq_dim)
-        if self.reverse_input:
-            steps = list(reversed(steps))
 
-        outs   = []
-        h_prev = h0
+        if self.batch_first:
+            seq_dim = 1
+        else:
+            seq_dim = 0
+            
+        if self.parallel:
+            # -----------------------------------------------------------------
+            # Parallel / Heinsen-associative scan path
+            # -----------------------------------------------------------------
+            # 1. Project all inputs at once
+            proj = F.linear(q_in, w_in, b_in)  # (B, T, 2H) or (T, B, 2H)
+            
+            h_tilde_pre, gate_pre = proj.chunk(2, dim=-1)
 
-        for step in steps:
-            h_prev = self.forward_iter(step, h_prev)
-            outs.append(h_prev)
+            # 2. Quantise
+            #    (Note: we quantise BEFORE the scan, exactly as in sequential mode)
+            h_tilde_q = _unpack_quant_tensor(self.acc_quant(min_gru_g(h_tilde_pre)))
+            if isinstance(h_tilde_q, tuple):
+                h_tilde_q = h_tilde_q[0]
 
-        if self.reverse_input:
-            outs = list(reversed(outs))
+            z_q = _unpack_quant_tensor(self.sigmoid_q(torch.sigmoid(gate_pre)))
+            if isinstance(z_q, tuple):
+                z_q = z_q[0]
 
-        out_seq = torch.stack(outs, dim=seq_dim)        # (T,B,H) / (B,T,H)
+            # 3. Handle reverse direction
+            if self.reverse_input:
+                h_tilde_q = h_tilde_q.flip(seq_dim)
+                z_q       = z_q.flip(seq_dim)
 
-        if self.return_quant:
-            # pack as IntQuantTensor so that downstream layers
-            # (e.g. exporters) see the same object type as in QuantGRU
-            out_seq = IntQuantTensor(
-                out_seq,
-                self.io_quant.scale(),
-                self.io_quant.zero_point(),
-                self.io_quant.bit_width(),
-                self.io_quant.is_signed,
-                training=self.training
-            )
+            # 4. Prepare log-space values for scan
+            #    h_t = z_t * h_{t-1} + (1 - z_t) * h_tilde_t
+            #    Same as:  h_t = a_t * h_{t-1} + b_t
+            #    Where:
+            #      a_t = z_t
+            #      b_t = (1 - z_t) * h_tilde_t
+            #
+            #    In log space:
+            #      log_a_t = log(z_t)
+            #      log_b_t = log((1 - z_t) * h_tilde_t)
+            #
+            #    We use a generic `_log_g` or explicit log for z,
+            #    taking care of 0 values where needed.
+            # NOTE: Usage of double precision to ease numerical instability
+            dtype = h_tilde_q.dtype
+            eps = 1e-16 # Use small epsilon for double precision
+            log_a = (z_q.double() + eps).log()
+            log_b = ((1. - z_q.double()) * h_tilde_q.double() + eps).log()
 
-        return out_seq, h_prev.unsqueeze(seq_dim)       # mimic GRU API
+            # 5. Associative scan
+            #    Because `_heinsen_associative_scan_log` expects (B, T, H),
+            #    we align dimensions first if needed.
+            if not self.batch_first:
+                log_a = log_a.transpose(0, 1)
+                log_b = log_b.transpose(0, 1)
+
+            h_scan = _heinsen_associative_scan_log(log_a, log_b)
+
+            if not self.batch_first:
+                h_scan = h_scan.transpose(0, 1)
+
+            # 6. Apply initial state h0
+            #    The scan computes only the contribution from the sequence.
+            #    h_t_final = h_scan_t + (product_{k=1}^t a_k) * h0
+            if h0 is not None:
+                # Cumulative product of a_t (in log space)
+                # cumsum is (B, T, H)
+                log_a_cumsum = log_a.cumsum(dim=1)
+                if not self.batch_first:
+                    log_a_cumsum = log_a_cumsum.transpose(0, 1)
+
+                h0_bc = h0.double().unsqueeze(seq_dim)
+                term = log_a_cumsum.exp() * h0_bc
+                h_scan = h_scan + term
+            
+            # Cast back to original dtype
+            h_scan = h_scan.to(dtype)
+            
+            # 7. Reverse back if needed
+            if self.reverse_input:
+                h_scan = h_scan.flip(seq_dim)
+
+            # 8. Create output sequence
+            q_out_seq = h_scan
+
+            # 9. Format outputs
+            # The cell no longer wraps the QuantTensor. It returns the raw tensor sequence.
+            
+            # Select last hidden state
+            valid_len = q_out_seq.size(seq_dim)
+            if self.batch_first:
+               h_n = q_out_seq[:, 0 if self.reverse_input else -1, :]
+            else:
+               h_n = q_out_seq[0 if self.reverse_input else -1, :, :]
+            h_n = h_n.unsqueeze(0)
+
+            return q_out_seq, h_n
+
+        else:
+            # -----------------------------------------------------------------
+            # Sequential path
+            # -----------------------------------------------------------------
+            q_inputs = q_in.unbind(seq_dim)
+            if self.reverse_input:
+                q_inputs = list(reversed(q_inputs))
+
+            q_outputs = torch.jit.annotate(List[Tensor], [])
+            q_h = h0 
+
+            for q_input in q_inputs:
+                q_h = self.forward_iter(q_input, q_h, w_in, b_in)
+                q_outputs.append(q_h) # q_h is a tensor here (forward_iter returns tensor)
+            
+            # Reconstruct sequence
+            if self.reverse_input:
+                 q_outputs = list(reversed(q_outputs))
+            
+            q_out_seq = torch.stack(q_outputs, dim=seq_dim)
+
+            # Cell returns the raw tensor sequence and last hidden state
+            # q_h holds the last state from the loop (which followed reverse order if set)
+            return q_out_seq, q_h.unsqueeze(0)
 
 
 # =======================================================================
@@ -1520,14 +1623,33 @@ class _QuantMinGRULayer(QuantRecurrentLayerMixin, nn.Module):
         dtype: torch.dtype | None,
         device: torch.device | None,
         return_quant_tensor: bool,
+        parallel: bool = False,
         **kwargs
     ):
         nn.Module.__init__(self)
 
+        # Add projection weights (shared for h̃  and gate)
+        self.in_proj = GateWeight(
+            input_size,
+            hidden_size * 2,
+            weight_quant=weight_quant,
+            dtype=dtype,
+            device=device,
+            **kwargs
+        )
+        # minGRU usually relies on no bias, but we support it for API parity
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(hidden_size * 2, dtype=dtype, device=device))
+        else:
+            self.register_parameter('bias', None)
+        
+        # Instantiate quantizer for bias if needed
+        self.bias_quant = bias_quant
+
         cell = _QuantMinGRUCell(
             input_size     = input_size,
             hidden_size    = hidden_size,
-            weight_quant   = weight_quant,
+            weight_quant   = weight_quant,  # Needed for proxies
             bias_quant     = bias_quant,
             io_quant       = io_quant,
             gate_acc_quant = gate_acc_quant,
@@ -1535,6 +1657,8 @@ class _QuantMinGRULayer(QuantRecurrentLayerMixin, nn.Module):
             batch_first    = batch_first,
             reverse_input  = reverse_input,
             return_quant   = return_quant_tensor,
+            parallel       = parallel,
+            fast_impl      = False,
             dtype          = dtype,
             device         = device,
             **kwargs
@@ -1552,44 +1676,52 @@ class _QuantMinGRULayer(QuantRecurrentLayerMixin, nn.Module):
             return_quant_tensor       = return_quant_tensor
         )
 
+        # We don't share weights between layers/directions in MinGRU yet.
+        self._weights_to_share = {}
+
     # the mixin already handles:   forward( inp, state )
     # – state packing/unpacking
     # – fast-path / export-path selection
     @property
     def weights_to_share(self):
-        # nothing to share – but must be a mapping, not None
-        return {}
-
+        return self._weights_to_share
 
     @property
     def quantizers_to_share(self):
         # idem – keep API contract satisfied
-        return {}
+        return {
+            'weight_quant': self.in_proj.weight_quant,
+            'bias_quant': self.bias_quant
+        }
 
 
     @property
     def fast_cell(self):
-        # if getattr(self, "_fast_cell", None) is not None:
-        #     return self._fast_cell
-# 
-        # # wrap proxies so the fast cell still returns tuples if quant disabled
-        # self._fast_cell = _QuantMinGRUCell(
-        #     output_quant       = self._wrap_act_proxy("output_quant"),
-        #     gate_acc_quant     = self._wrap_act_proxy("gate_acc_quant"),
-        #     sigmoid_quant      = self._wrap_act_proxy("sigmoid_quant"),
-        #     tanh_quant         = self._wrap_act_proxy("tanh_quant"),
-        #     reverse_input      = self.cell.reverse_input,
-        #     batch_first        = self.cell.batch_first,
-        #     output_quant_enabled = self.cell.output_quant.is_quant_enabled,
-        #     fast_impl          = True,
-        # )
-        # if brevitas.config.JIT_ENABLED:
-        #     self._fast_cell = torch.jit.script(self._fast_cell)
-        # return self._fast_cell
+        if getattr(self, "_fast_cell", None) is not None:
+            return self._fast_cell
 
-
-        if getattr(self, "_fast_cell", None) is None:
-            self._fast_cell = self.cell
+        # wrap proxies so the fast cell still returns tuples if quant disabled
+        self._fast_cell = _QuantMinGRUCell(
+            input_size       = self.input_size,
+            hidden_size      = self.hidden_size,
+            weight_quant     = self.in_proj.weight_quant,
+            bias_quant       = None,
+            io_quant         = self._wrap_act_proxy("io_quant"),
+            gate_acc_quant   = self._wrap_act_proxy("acc_quant"),
+            sigmoid_quant    = self._wrap_act_proxy("sigmoid_q"),
+            batch_first      = self.cell.batch_first,
+            reverse_input    = self.cell.reverse_input,
+            return_quant     = self.cell.return_quant,
+            parallel         = self.cell.parallel,
+            fast_impl        = True,
+            dtype            = self.in_proj.weight.dtype,
+            device           = self.in_proj.weight.device,
+            output_quant_enabled = self.cell.io_quant.is_quant_enabled
+        )
+        if brevitas.config.JIT_ENABLED and not self.cell.parallel:
+             # JIT not fully supported for parallel scan yet due to complex ops
+             self._fast_cell = torch.jit.script(self._fast_cell)
+             
         return self._fast_cell
 
 
@@ -1605,13 +1737,31 @@ class _QuantMinGRULayer(QuantRecurrentLayerMixin, nn.Module):
         cell = self.export_handler if self.export_mode else (
                self.fast_cell      if self.fast_mode   else self.cell)
 
-        # Run the cell – it owns its projection weights
-        q_out_seq, q_h_n = cell(q_in_val, _unpack_quant_tensor(q_h0))
+        # Quantize layer parameters
+        q_w_in = self.in_proj()
+        
+        q_b_in = self.bias
+        if q_b_in is not None and self.bias_quant is not None:
+            q_b_in = self.bias_quant(q_b_in)
+        
+        q_w_in_val = _unpack_quant_tensor(q_w_in)
+        q_b_in_val = _unpack_quant_tensor(q_b_in)
 
-        # Pack results
-        q_out = self.pack_quant_outputs(q_out_seq)
-        q_h_n = self.pack_quant_state(q_h_n, self.cell.io_quant)
-        return q_out, q_h_n
+        # Run the cell
+        q_out_seq, q_h_n = cell(q_in_val, _unpack_quant_tensor(q_h0), q_w_in_val, q_b_in_val)
+
+        # Pack sequence (we only pack the sequence, h_n corresponds to cell state)
+        if self.return_quant_tensor and self.io_quant.is_quant_enabled:
+            q_out_seq = IntQuantTensor(
+                q_out_seq,
+                self.io_quant.scale(),
+                self.io_quant.zero_point(),
+                self.io_quant.bit_width(),
+                self.io_quant.is_signed,
+                training=self.training
+            )
+
+        return q_out_seq, q_h_n
 
 
 # =======================================================================
@@ -1622,7 +1772,7 @@ class QuantMinGRU(QuantRecurrentStackBase):
     r"""
     **QuantMinGRU**
 
-    Minimal-parameter GRU with quantisation;
+    Minimal GRU with quantisation;
     same external API as :class:`~brevitas.nn.quant_rnn.QuantGRU`.
     """
 
@@ -1632,8 +1782,8 @@ class QuantMinGRU(QuantRecurrentStackBase):
         hidden_size: int,
         num_layers:  int                   = 1,
         bias:        bool                  = False,   # minGRU has no bias - keep for API
-        batch_first: bool                  = False,
-        bidirectional: bool                = False,
+        batch_first: bool                  = False,   # minGRU has no batch_first - keep for API
+        bidirectional: bool                = False,   # minGRU has no bidirectional - keep for API
         # quantiser defaults ------------------------------------------------
         weight_quant                      = Int8WeightPerTensorFloat,
         bias_quant                        = Int32Bias,            # ignored
@@ -1646,6 +1796,7 @@ class QuantMinGRU(QuantRecurrentStackBase):
         shared_intra_layer_gate_acc_quant: bool      = False,
         # misc --------------------------------------------------------------
         return_quant_tensor: bool         = False,
+        parallel: bool                    = False,
         dtype: torch.dtype | None         = None,
         device: torch.device | None       = None,
         **kwargs,
@@ -1670,5 +1821,6 @@ class QuantMinGRU(QuantRecurrentStackBase):
             sigmoid_quant     = sigmoid_quant,
             shared_intra_layer_weight_quant   = shared_intra_layer_weight_quant,
             shared_intra_layer_gate_acc_quant = shared_intra_layer_gate_acc_quant,
+            parallel          = parallel,
             **kwargs,
         )
