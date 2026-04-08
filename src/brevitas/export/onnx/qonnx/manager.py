@@ -18,6 +18,7 @@ from brevitas.utils.logging import setup_logger
 from .function import BrevitasBinaryQuantFn
 from .function import BrevitasQuantFn
 from .function import BrevitasQuantLSTMCellFn
+from .function import BrevitasQuantGRUCellFn
 from .function import BrevitasTruncFn
 from .function import DOMAIN_STRING as QONNX_DOMAIN_STRING
 from .function import DOMAIN_VERSION as QONNX_DOMAIN_VERSION
@@ -27,6 +28,7 @@ from .handler import BrevitasBiasQuantProxyHandler
 from .handler import BrevitasDecoupledWeightQuantProxyHandler
 from .handler import BrevitasDecoupledWeightQuantWithInputProxyHandler
 from .handler import BrevitasQuantLSTMLayerHandler
+from .handler import BrevitasQuantGRULayerHandler
 from .handler import BrevitasTruncQuantProxyHandler
 from .handler import BrevitasWeightFloatQuantProxyHandler
 from .handler import BrevitasWeightQuantProxyHandler
@@ -51,6 +53,7 @@ class QONNXManager(ONNXBaseManager):
         BrevitasDecoupledWeightQuantWithInputProxyHandler,
         BrevitasTruncQuantProxyHandler,
         BrevitasQuantLSTMLayerHandler,
+        BrevitasQuantGRULayerHandler,
         BrevitasWeightFloatQuantProxyHandler,
         BrevitasActFloatQuantProxyHandler]
 
@@ -59,7 +62,8 @@ class QONNXManager(ONNXBaseManager):
         BrevitasQuantFn,
         BrevitasBinaryQuantFn,
         BrevitasTruncFn,
-        BrevitasQuantLSTMCellFn]
+        BrevitasQuantLSTMCellFn,
+        BrevitasQuantGRUCellFn]
 
     @classmethod
     def set_export_mode(cls, model: Module, enabled: bool):

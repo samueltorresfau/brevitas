@@ -23,6 +23,7 @@ from brevitas.export.common.handler.qcdq import QCDQCastWeightQuantProxyHandlerM
 from brevitas.export.common.handler.qcdq import QMixin
 from brevitas.export.onnx.handler import ONNXBaseHandler
 from brevitas.export.onnx.handler import QuantLSTMLayerHandler
+from brevitas.export.onnx.handler import QuantGRULayerHandler
 from brevitas.inject.enum import ScalingPerOutputType
 
 from ..function import CastFn
@@ -215,4 +216,30 @@ class StdQCDQCastONNXQuantLSTMLayerHandler(QuantLSTMLayerHandler):
             quant_bias_output):
         raise RuntimeError(
             "Quantized LSTM cell is not supported for ONNX QCDQ "
+            "(weights only quantization is). Use export_qonnx.")
+
+class QuantONNXGRULayerHandler(ONNXBaseHandler):
+    # This is a temporary hack because QuantGRULayerHandler is not designed as a Mixin
+    pass
+
+class StdQCDQCastONNXQuantGRULayerHandler(QuantGRULayerHandler):
+
+    def quantized_cell_symbolic_execution(
+            self,
+            quant_input,
+            quant_hidden_state,
+            quant_weight_ir,
+            quant_weight_iz,
+            quant_weight_in,
+            quant_weight_hr,
+            quant_weight_hz,
+            quant_weight_hn,
+            quant_bias_ir,
+            quant_bias_iz,
+            quant_bias_in,
+            quant_bias_hr,
+            quant_bias_hz,
+            quant_bias_hn):
+        raise RuntimeError(
+            "Quantized GRU cell is not supported for ONNX QCDQ "
             "(weights only quantization is). Use export_qonnx.")

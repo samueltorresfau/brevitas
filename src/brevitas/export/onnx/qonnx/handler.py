@@ -9,6 +9,7 @@ from torch import Tensor
 
 from brevitas.export.onnx.handler import ONNXBaseHandler
 from brevitas.export.onnx.handler import QuantLSTMLayerHandler
+from brevitas.export.onnx.handler import QuantGRULayerHandler
 from brevitas.proxy import ActQuantProxyFromInjector
 from brevitas.proxy import BiasQuantProxyFromInjector
 from brevitas.proxy import DecoupledWeightQuantProxyFromInjector
@@ -281,4 +282,40 @@ class BrevitasQuantLSTMLayerHandler(QuantLSTMLayerHandler):
             quant_bias_forget,
             quant_bias_cell,
             quant_bias_output,
+            *self.symbolic_kwargs.values())
+
+class BrevitasQuantGRULayerHandler(QuantGRULayerHandler):
+
+    def quantized_cell_symbolic_execution(
+            self,
+            quant_input,
+            quant_hidden_state,
+            quant_weight_ir,
+            quant_weight_iz,
+            quant_weight_in,
+            quant_weight_hr,
+            quant_weight_hz,
+            quant_weight_hn,
+            quant_bias_ir,
+            quant_bias_iz,
+            quant_bias_in,
+            quant_bias_hr,
+            quant_bias_hz,
+            quant_bias_hn):
+        from .function import BrevitasQuantGRUCellFn
+        return BrevitasQuantGRUCellFn.apply(
+            quant_input,
+            quant_hidden_state,
+            quant_weight_ir,
+            quant_weight_iz,
+            quant_weight_in,
+            quant_weight_hr,
+            quant_weight_hz,
+            quant_weight_hn,
+            quant_bias_ir,
+            quant_bias_iz,
+            quant_bias_in,
+            quant_bias_hr,
+            quant_bias_hz,
+            quant_bias_hn,
             *self.symbolic_kwargs.values())

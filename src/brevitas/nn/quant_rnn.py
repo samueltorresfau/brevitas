@@ -1115,7 +1115,7 @@ class _QuantGRUCell(nn.Module):
             q_outputs += [q_h_tuple]
             q_h = q_h_tuple[0]        # unwrap QuantTensor → Tensor
 
-        return q_outputs
+        return q_outputs, q_outputs[-1]
 # ---------------------------------------------------------------------------
 
 class _QuantGRULayer(QuantRecurrentLayerMixin, nn.Module):
@@ -1282,16 +1282,18 @@ class _QuantGRULayer(QuantRecurrentLayerMixin, nn.Module):
         q_in_val = _unpack_quant_tensor(q_in)
 
         # --- fetch quantised weights + biases -----------------------------
-        w_ir, w_hr, b_ir, b_hr = self.gate_params_fwd(self.reset_gate_params,  q_in, two_bias=True)
-        w_iz, w_hz, b_iz, b_hz = self.gate_params_fwd(self.update_gate_params, q_in, two_bias=True)
-        w_in, w_hn, b_in, b_hn = self.gate_params_fwd(self.new_gate_params,    q_in, two_bias=True)
+        w_ir, w_hr, b_ir_tuple, b_hr_tuple = self.gate_params_fwd(self.reset_gate_params,  q_in, two_bias=True)
+        w_iz, w_hz, b_iz_tuple, b_hz_tuple = self.gate_params_fwd(self.update_gate_params, q_in, two_bias=True)
+        w_in, w_hn, b_in_tuple, b_hn_tuple = self.gate_params_fwd(self.new_gate_params,    q_in, two_bias=True)
 
-        # handle optional biases
+        # Unpack biases or zero them out if absent
         device = q_in_val.device
-        def _safe_bias(b):
-            return torch.tensor(0., device=device) if b is None else _unpack_quant_tensor(b)
-        b_ir, b_iz, b_in = (_safe_bias(b) for b in (b_ir, b_iz, b_in))
-        b_hr, b_hz, b_hn = (_safe_bias(b) for b in (b_hr, b_hz, b_hn))
+        b_ir = _unpack_quant_tensor(b_ir_tuple) if b_ir_tuple is not None else torch.tensor(0., device=device)
+        b_iz = _unpack_quant_tensor(b_iz_tuple) if b_iz_tuple is not None else torch.tensor(0., device=device)
+        b_in = _unpack_quant_tensor(b_in_tuple) if b_in_tuple is not None else torch.tensor(0., device=device)
+        b_hr = _unpack_quant_tensor(b_hr_tuple) if b_hr_tuple is not None else torch.tensor(0., device=device)
+        b_hz = _unpack_quant_tensor(b_hz_tuple) if b_hz_tuple is not None else torch.tensor(0., device=device)
+        b_hn = _unpack_quant_tensor(b_hn_tuple) if b_hn_tuple is not None else torch.tensor(0., device=device)
 
         # hidden state -----------------------------------------------------
         q_h = self.maybe_quantize_state(q_in_val, state, self.cell.output_quant)
@@ -1300,16 +1302,22 @@ class _QuantGRULayer(QuantRecurrentLayerMixin, nn.Module):
         cell = self.export_handler if self.export_mode else (
                self.fast_cell    if self.fast_mode   else self.cell)
 
-        q_out_seq = cell(
+        cell_out = cell(
             q_in_val,
             _unpack_quant_tensor(q_h),
             _unpack_quant_tensor(w_ir), _unpack_quant_tensor(w_iz), _unpack_quant_tensor(w_in),
             _unpack_quant_tensor(w_hr), _unpack_quant_tensor(w_hz), _unpack_quant_tensor(w_hn),
             b_ir, b_iz, b_in,
             b_hr, b_hz, b_hn)
+            
+        if self.export_mode:
+            q_out_seq, q_h_n = cell_out
+        else:
+            q_out_seq = cell_out[0]
+            q_h_n = cell_out[1]
 
         q_out = self.pack_quant_outputs(q_out_seq)
-        q_h_n = self.pack_quant_state(q_out_seq[-1], self.cell.output_quant)
+        q_h_n = self.pack_quant_state(q_h_n, self.cell.output_quant)
         return q_out, q_h_n
 
 

@@ -23,6 +23,7 @@ from .handler import StdQCDQCastONNXActQuantProxyHandler
 from .handler import StdQCDQCastONNXDecoupledWeightQuantProxyHandler
 from .handler import StdQCDQCastONNXDecoupledWeightQuantWithInputProxyHandler
 from .handler import StdQCDQCastONNXQuantLSTMLayerHandler
+from .handler import StdQCDQCastONNXQuantGRULayerHandler
 from .handler import StdQCDQCastONNXTruncQuantProxyHandler
 from .handler import StdQCDQCastONNXWeightQuantProxyHandler
 
@@ -46,7 +47,8 @@ class StdQCDQONNXManager(StdONNXBaseManager):
         StdDynamicQDQCastONNXActQuantProxyHandler,
         StdQCDQCastONNXTruncQuantProxyHandler,
         StdQCDQCastONNXDecoupledWeightQuantWithInputProxyHandler,
-        StdQCDQCastONNXQuantLSTMLayerHandler]
+        StdQCDQCastONNXQuantLSTMLayerHandler,
+        StdQCDQCastONNXQuantGRULayerHandler]
 
     custom_fns = [
         DebugMarkerFunction,

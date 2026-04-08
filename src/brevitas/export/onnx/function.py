@@ -62,3 +62,53 @@ class LSTMCellFn(Function):
         hidden_state = hidden_state.squeeze(state_dir_axes.item())
         cell_state = cell_state.squeeze(state_dir_axes.item())
         return outputs, hidden_state, cell_state
+
+class GRUCellFn(Function):
+
+    @staticmethod
+    def symbolic(
+            g,
+            inp,
+            weight_w,
+            weight_r,
+            bias,
+            sequence_lens,
+            hidden_state,
+            direction,
+            hidden_size,
+            layout,
+            output_dir_axes,
+            state_dir_axes):
+        outputs, hidden_state = g.op(
+            f'GRU',
+            inp,
+            weight_w,
+            weight_r,
+            bias,
+            sequence_lens,
+            hidden_state,
+            direction_s=direction,
+            hidden_size_i=hidden_size,
+            layout_i=layout,
+            outputs=2)
+        outputs = g.op(f'Squeeze', outputs, output_dir_axes)
+        hidden_state = g.op(f'Squeeze', hidden_state, state_dir_axes)
+        return outputs, hidden_state
+
+    @staticmethod
+    def forward(
+            ctx,
+            inp,
+            weight_w,
+            weight_r,
+            bias,
+            sequence_lens,
+            hidden_state,
+            direction,
+            hidden_size,
+            layout,
+            output_dir_axes,
+            state_dir_axes):
+        outputs = torch.zeros(inp.size(0), inp.size(1), hidden_state.size(1), device=inp.device)
+        hidden_state = hidden_state.squeeze(state_dir_axes.item())
+        return outputs, hidden_state

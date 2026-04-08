@@ -214,3 +214,30 @@ def test_debug_brevitas_onnx_export():
     export_brevitas_onnx(model, input_t=input_tensor, export_path='generic_debug.onnx')
     model(input_tensor)
     assert debug_hook.values
+
+@jit_disabled_for_export()
+def test_quant_gru_export():
+    from brevitas.nn import QuantGRU
+    IN_SIZE = (3, 2, 8)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gru = QuantGRU(
+                input_size=8,
+                hidden_size=16,
+                num_layers=1,
+                batch_first=True,
+                bidirectional=False,
+                return_quant_tensor=False)
+
+        def forward(self, x):
+            out, _ = self.gru(x)
+            return out
+
+    inp = torch.randn(IN_SIZE)
+    model = Model()
+    model(inp)  # collect scale factors
+    model.eval()
+    export_qonnx(model, inp, export_path='quant_gru_export.onnx')
+    os.remove('quant_gru_export.onnx')
