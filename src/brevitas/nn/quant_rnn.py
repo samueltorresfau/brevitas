@@ -1595,6 +1595,7 @@ class _QuantMinGRUCell(nn.Module):
 
             # Cell returns the raw tensor sequence and last hidden state
             # q_h holds the last state from the loop (which followed reverse order if set)
+            assert q_h is not None
             return q_out_seq, q_h.unsqueeze(0)
 
 
@@ -1746,6 +1747,10 @@ class _QuantMinGRULayer(QuantRecurrentLayerMixin, nn.Module):
         
         q_w_in_val = _unpack_quant_tensor(q_w_in)
         q_b_in_val = _unpack_quant_tensor(q_b_in)
+        
+        # Ensure bias is a tensor even if None (e.g. for export/tracing)
+        if q_b_in_val is None:
+            q_b_in_val = torch.zeros(2 * self.hidden_size, device=q_in_val.device, dtype=q_in_val.dtype)
 
         # Run the cell
         q_out_seq, q_h_n = cell(q_in_val, _unpack_quant_tensor(q_h0), q_w_in_val, q_b_in_val)

@@ -547,6 +547,10 @@ class TestRecurrent:
              shared_input_hidden_weights = True
 
         seq_len, batch_size, input_size, hidden_size = 7, 4, 8, 16
+        if shared_input_hidden_weights:
+             input_size = hidden_size
+             bidirectional = True
+             num_layers = 1
         model = QuantGRU(
             input_size,
             hidden_size,

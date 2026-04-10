@@ -622,3 +622,100 @@ class BrevitasQuantGRUCellFn(Function):
             quant_hidden_state.size(1),
             device=quant_hidden_state.device)
         return quant_outputs, quant_hidden_state
+
+class BrevitasQuantMinGRUCellFn(Function):
+
+    @staticmethod
+    def symbolic(
+            g,
+            quant_input,
+            quant_hidden_state,
+            quant_weight_in,
+            quant_bias_in,
+            batch_first,
+            reverse_input,
+            # Output quant
+            output_scale,
+            output_zero_point,
+            output_bit_width,
+            output_narrow_range,
+            output_signed,
+            output_rounding_mode,
+            # Acc quant
+            acc_scale,
+            acc_zero_point,
+            acc_bit_width,
+            acc_narrow_range,
+            acc_signed,
+            acc_rounding_mode,
+            # Sigmoid quant
+            sigmoid_scale,
+            sigmoid_zero_point,
+            sigmoid_bit_width,
+            sigmoid_narrow_range,
+            sigmoid_signed,
+            sigmoid_rounding_mode):
+        return g.op(
+            f'{DOMAIN_STRING}::QuantMinGRUCell',
+            quant_input,
+            quant_hidden_state,
+            quant_weight_in,
+            quant_bias_in,
+            output_scale,
+            output_zero_point,
+            output_bit_width,
+            acc_scale,
+            acc_zero_point,
+            acc_bit_width,
+            sigmoid_scale,
+            sigmoid_zero_point,
+            sigmoid_bit_width,
+            batch_first_i=batch_first,
+            reverse_input_i=reverse_input,
+            output_narrow_i=output_narrow_range,
+            output_signed_i=output_signed,
+            output_rounding_mode_s=output_rounding_mode,
+            acc_narrow_i=acc_narrow_range,
+            acc_signed_i=acc_signed,
+            acc_rounding_mode_s=acc_rounding_mode,
+            sigmoid_narrow_i=sigmoid_narrow_range,
+            sigmoid_signed_i=sigmoid_signed,
+            sigmoid_rounding_mode_s=sigmoid_rounding_mode,
+            outputs=2)
+
+    @staticmethod
+    def forward(
+            ctx,
+            quant_input,
+            quant_hidden_state,
+            quant_weight_in,
+            quant_bias_in,
+            batch_first,
+            reverse_input,
+            # Output quant
+            output_scale,
+            output_zero_point,
+            output_bit_width,
+            output_narrow_range,
+            output_signed,
+            output_rounding_mode,
+            # Acc quant
+            acc_scale,
+            acc_zero_point,
+            acc_bit_width,
+            acc_narrow_range,
+            acc_signed,
+            acc_rounding_mode,
+            # Sigmoid quant
+            sigmoid_scale,
+            sigmoid_zero_point,
+            sigmoid_bit_width,
+            sigmoid_narrow_range,
+            sigmoid_signed,
+            sigmoid_rounding_mode):
+        quant_outputs = torch.zeros(
+            quant_input.size(0),
+            quant_input.size(1),
+            quant_hidden_state.size(1),
+            device=quant_hidden_state.device)
+        return quant_outputs, quant_hidden_state

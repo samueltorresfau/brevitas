@@ -12,6 +12,7 @@ from brevitas.export.onnx import onnx_export_opset
 from brevitas.export.onnx.debug import DebugMarkerFunction
 from brevitas.nn.quant_rnn import _QuantLSTMLayer
 from brevitas.nn.quant_rnn import _QuantGRULayer
+from brevitas.nn.quant_rnn import _QuantMinGRULayer
 
 from .function import LSTMCellFn
 
@@ -20,7 +21,8 @@ __all__ = [
     'Kernel2dApplHandlerMixin',
     'ONNXBaseHandler',
     'QuantLSTMLayerHandler',
-    "QuantGRULayerHandler"]
+    'QuantGRULayerHandler',
+    'QuantMinGRULayerHandler']
 
 
 class Kernel1dApplHandlerMixin(ABC):
@@ -451,3 +453,57 @@ class QuantGRULayerHandler(ONNXBaseHandler, ABC):
                 int(self.symbolic_kwargs['batch_first']),
                 output_dir_axes,
                 state_dir_axes)
+
+
+class QuantMinGRULayerHandler(ONNXBaseHandler, ABC):
+    handled_layer = _QuantMinGRULayer
+
+    def prepare_for_export(self, module: _QuantMinGRULayer):
+        self.symbolic_kwargs = {
+            'batch_first': module.cell.batch_first,
+            'reverse_input': module.cell.reverse_input}
+        quantizers = {
+            'output': module.cell.io_quant,
+            'acc': module.cell.acc_quant,
+            'sigmoid': module.cell.sigmoid_q
+        }
+
+        if all([q.is_quant_enabled for q in quantizers.values()]):
+            self.quantized_cell = True
+        elif all([not q.is_quant_enabled for q in quantizers.values()]):
+            self.quantized_cell = False
+        else:
+            raise RuntimeError("Export of a partially quantized MinGRU cell not supported.")
+
+        if self.quantized_cell:
+            for (name, quant) in quantizers.items():
+                self.symbolic_kwargs[name + '_scale'] = quant.scale()
+                self.symbolic_kwargs[name + '_zero_point'] = quant.zero_point()
+                self.symbolic_kwargs[name + '_bit_width'] = quant.bit_width()
+                self.symbolic_kwargs[name + '_narrow_range'] = quant.is_narrow_range
+                self.symbolic_kwargs[name + '_signed'] = quant.is_signed
+                self.symbolic_kwargs[name + '_rounding_mode'] = quant.rounding_mode
+
+    @abstractmethod
+    def quantized_cell_symbolic_execution(
+            self,
+            quant_input,
+            quant_hidden_state,
+            quant_weight_in,
+            quant_bias_in):
+        pass
+
+    def symbolic_execution(
+            self,
+            quant_input,
+            quant_hidden_state,
+            quant_weight_in,
+            quant_bias_in):
+        if self.quantized_cell:
+            return self.quantized_cell_symbolic_execution(
+                quant_input,
+                quant_hidden_state,
+                quant_weight_in,
+                quant_bias_in)
+        else:
+            raise RuntimeError("Standard ONNX export of float MinGRU cell not supported.")

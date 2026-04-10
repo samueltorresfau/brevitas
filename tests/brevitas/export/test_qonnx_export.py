@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import os
-
+import pytest
 import torch
 
 from brevitas.export import enable_debug
@@ -241,3 +241,37 @@ def test_quant_gru_export():
     model.eval()
     export_qonnx(model, inp, export_path='quant_gru_export.onnx')
     os.remove('quant_gru_export.onnx')
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("batch_first", [False, True])
+@pytest.mark.parametrize("bidirectional", [False, True])
+@pytest.mark.parametrize("num_layers", [1, 2])
+@jit_disabled_for_export()
+def test_quant_min_gru_export(parallel, batch_first, bidirectional, num_layers):
+    from brevitas.nn import QuantMinGRU
+    IN_SIZE = (3, 2, 8) if not batch_first else (2, 3, 8)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gru = QuantMinGRU(
+                input_size=8,
+                hidden_size=16,
+                num_layers=num_layers,
+                batch_first=batch_first,
+                bidirectional=bidirectional,
+                parallel=parallel,
+                return_quant_tensor=False)
+
+        def forward(self, x):
+            out, _ = self.gru(x)
+            return out
+
+    inp = torch.randn(IN_SIZE)
+    model = Model()
+    model(inp) 
+    model.eval()
+    
+    export_name = f'quant_min_gru_export_p{parallel}_b{batch_first}_bd{bidirectional}_l{num_layers}.onnx'
+    export_qonnx(model, inp, export_path=export_name)
+    os.remove(export_name)
